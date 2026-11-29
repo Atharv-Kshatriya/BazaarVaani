@@ -1,0 +1,42 @@
+flowchart LR
+  subgraph People["One city network"]
+    SH["Shopkeeper<br/>WhatsApp voice, photos"]
+    WH["Wholesaler<br/>billing console"]
+    CU["Customer<br/>marketplace (web)"]
+  end
+  WA["WhatsApp Business<br/>Cloud API"]
+  subgraph AWS["AWS Free plan · Asia Pacific (Sydney)"]
+    CF["CloudFront<br/>HTTPS, security headers"]
+    S3W[("S3<br/>web app")]
+    APIGW["API Gateway<br/>HTTP API"]
+    LAPI["Lambda<br/>API: wholesale, shop,<br/>marketplace"]
+    LWH["Lambda<br/>webhook"]
+    LW["Lambda<br/>worker: intent router"]
+    VX["Bedrock · Voxtral<br/>hears Hindi / Hinglish<br/>voice notes"]
+    EB["EventBridge Scheduler<br/>08:00 IST brief"]
+    BR["Bedrock · Nova Lite<br/>orders, photos, listings,<br/>translation, Munim-ji"]
+    NC["Amazon Nova Canvas<br/>background removal<br/>(us-east-1)"]
+    PO["Amazon Polly<br/>Hindi voice replies"]
+    DDB[("DynamoDB<br/>bills, listings + sales series,<br/>marketplace orders")]
+    S3M[("S3<br/>media, studio photos")]
+    SNS["SNS · CloudWatch · X-Ray<br/>Budgets"]
+  end
+  SH --> WA --> CF
+  WH --> CF
+  CU --> CF
+  CF --> S3W
+  CF --> APIGW --> LAPI & LWH
+  LWH -- async --> LW
+  LAPI -- async --> LW
+  LW --> VX
+  LW --> BR
+  LW --> NC
+  LAPI --> NC
+  LAPI --> BR
+  LW --> PO
+  LW --> DDB
+  LAPI --> DDB
+  LW --> S3M
+  LW -- bills, sale logs,<br/>listing ready --> WA
+  EB --> LW
+  LW --> SNS

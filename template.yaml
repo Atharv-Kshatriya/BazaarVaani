@@ -1,0 +1,419 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BazaarVaani - Tier 2 lifestyle shops run by WhatsApp voice: restock orders become
+  wholesaler GST bills, stock updates itself, photos become marketplace listings
+  (Cloud Studio), and customers order with same-day batched delivery.
+
+Parameters:
+  StudioRegion:
+    Type: String
+    Default: us-east-1
+    Description: Region where Amazon Nova Canvas removes photo backgrounds for Cloud Studio.
+  ModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: Bedrock model or inference profile used first (multimodal).
+  FallbackModelIds:
+    Type: String
+    Default: apac.amazon.nova-lite-v1:0,global.amazon.nova-2-lite-v1:0,amazon.nova-pro-v1:0,apac.amazon.nova-pro-v1:0,amazon.nova-micro-v1:0,apac.amazon.nova-micro-v1:0
+    Description: Comma-separated Bedrock ids tried in order if the first is unavailable.
+  SpeechModelIds:
+    Type: String
+    Default: mistral.voxtral-small-24b-2507,mistral.voxtral-mini-3b-2507
+    Description: Bedrock speech-to-text models for voice notes (tried in order). Works on the AWS Free plan.
+  OwnerEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Gets the 08:00 IST morning brief (SNS) and the budget alert.
+  BudgetUSD:
+    Type: Number
+    Default: 10
+    Description: Monthly cost alarm threshold (only created when OwnerEmail is set).
+  WhatsAppToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional. WhatsApp Cloud API access token (Meta developer app).
+  WhatsAppPhoneNumberId:
+    Type: String
+    Default: ""
+    Description: Optional. WhatsApp Cloud API phone number id.
+  WhatsAppVerifyToken:
+    Type: String
+    Default: bazaarvaani-verify
+    Description: Any string; paste the same value in Meta's webhook settings.
+  WhatsAppAppSecret:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional. Meta app secret, enables webhook signature checks.
+  GraphApiVersion:
+    Type: String
+    Default: v23.0
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref OwnerEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    CodeUri: backend/src/
+    MemorySize: 512
+    Timeout: 29
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref Table
+        MEDIA_BUCKET: !Ref MediaBucket
+        MODEL_ID: !Ref ModelId
+        FALLBACK_MODEL_IDS: !Ref FallbackModelIds
+        SPEECH_MODEL_IDS: !Ref SpeechModelIds
+        STUDIO_REGION: !Ref StudioRegion
+        WHATSAPP_TOKEN: !Ref WhatsAppToken
+        WHATSAPP_PHONE_NUMBER_ID: !Ref WhatsAppPhoneNumberId
+        WHATSAPP_VERIFY_TOKEN: !Ref WhatsAppVerifyToken
+        WHATSAPP_APP_SECRET: !Ref WhatsAppAppSecret
+        GRAPH_API_VERSION: !Ref GraphApiVersion
+        OWNER_TOPIC_ARN: !Ref OwnerTopic
+        APP_URL_PARAM: !Sub "/${AWS::StackName}/app-url"
+        LINK_SECRET: !Select [2, !Split ["/", !Ref AWS::StackId]]
+        POWERTOOLS_SERVICE_NAME: bazaarvaani
+
+Resources:
+  # ------------------------------------------------------------------ data
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: false }
+      SSESpecification: { SSEEnabled: true }
+
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: inbound-30d, Status: Enabled, Prefix: inbound/, ExpirationInDays: 30 }
+          - { Id: outbound-30d, Status: Enabled, Prefix: outbound/, ExpirationInDays: 30 }
+          - { Id: transcripts-30d, Status: Enabled, Prefix: transcripts/, ExpirationInDays: 30 }
+
+  OwnerTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: BazaarVaani
+
+  OwnerSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref OwnerTopic
+      Protocol: email
+      Endpoint: !Ref OwnerEmail
+
+  # ------------------------------------------------------------------ permissions
+  AppPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem,
+                     dynamodb:Query, dynamodb:BatchWriteItem]
+            Resource: !GetAtt Table.Arn
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:HeadObject]
+            Resource: !Sub "${MediaBucket.Arn}/*"
+          - Effect: Allow
+            Action: [s3:ListBucket]
+            Resource: !GetAtt MediaBucket.Arn
+          - Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource:
+              - "arn:aws:bedrock:*::foundation-model/*"
+              - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
+              - "arn:aws:bedrock:*:*:inference-profile/*"
+          - Effect: Allow   # lets Bedrock enable a serverless model on its first call
+            Action: [aws-marketplace:ViewSubscriptions, aws-marketplace:Subscribe]
+            Resource: "*"
+          - Effect: Allow   # optional: only used where the account's plan includes these services
+            Action: [transcribe:StartTranscriptionJob, transcribe:GetTranscriptionJob]
+            Resource: "*"
+          - Effect: Allow
+            Action: [polly:SynthesizeSpeech, translate:TranslateText, textract:DetectDocumentText]
+            Resource: "*"
+          - Effect: Allow
+            Action: [sns:Publish]
+            Resource: !Ref OwnerTopic
+          - Effect: Allow
+            Action: [ssm:GetParameter]
+            Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${AWS::StackName}/app-url"
+
+  # ------------------------------------------------------------------ API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: [content-type, x-bazaarvaani-key]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 40
+        ThrottlingRateLimit: 20
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: BazaarVaani dashboard API
+      Handler: bazaarvaani.handlers.api.handler
+      Policies:
+        - !Ref AppPolicy
+        - LambdaInvokePolicy: { FunctionName: !Ref WorkerFunction }
+      Environment:
+        Variables:
+          WORKER_FUNCTION: !Ref WorkerFunction
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: "/api/{proxy+}"
+            Method: ANY
+
+  WebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: WhatsApp Cloud API webhook
+      Handler: bazaarvaani.handlers.webhook.handler
+      Timeout: 15
+      Policies:
+        - !Ref AppPolicy
+        - LambdaInvokePolicy: { FunctionName: !Ref WorkerFunction }
+      Environment:
+        Variables:
+          WORKER_FUNCTION: !Ref WorkerFunction
+      Events:
+        Verify:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /webhook/whatsapp
+            Method: GET
+        Receive:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /webhook/whatsapp
+            Method: POST
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Reads orders (Bedrock speech, vision and text), prices them, replies
+      Handler: bazaarvaani.handlers.worker.handler
+      Timeout: 120
+      Policies: [!Ref AppPolicy]
+      EventInvokeConfig:
+        MaximumRetryAttempts: 1
+
+  TranscribeDoneFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Fallback only - continues an order when Amazon Transcribe finishes
+      Handler: bazaarvaani.handlers.transcribe_done.handler
+      Timeout: 120
+      Policies: [!Ref AppPolicy]
+      Events:
+        JobDone:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.transcribe]
+              detail-type: [Transcribe Job State Change]
+              detail:
+                TranscriptionJobStatus: [COMPLETED, FAILED]
+                TranscriptionJobName: [{ prefix: bb- }]
+
+  MorningBriefFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: 08:00 IST morning brief to the owner
+      Handler: bazaarvaani.handlers.scheduled.handler
+      Timeout: 60
+      Policies: [!Ref AppPolicy]
+      Events:
+        Daily:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 8 * * ? *)
+            ScheduleExpressionTimezone: Asia/Kolkata
+
+  SeedFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Creates or resets the demo distributor
+      Handler: bazaarvaani.handlers.seed_handler.handler
+      Timeout: 120
+      Policies: [!Ref AppPolicy]
+
+  # ------------------------------------------------------------------ web app
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  WebOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-web-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: BazaarVaani
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: web
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            S3OriginConfig: { OriginAccessIdentity: "" }
+            OriginAccessControlId: !GetAtt WebOAC.Id
+          - Id: api
+            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            CustomOriginConfig: { OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2] }
+        DefaultCacheBehavior:
+          TargetOriginId: web
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03 # Managed-SecurityHeadersPolicy
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # Managed-AllViewerExceptHostHeader
+          - PathPattern: /webhook/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  AppUrlParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${AWS::StackName}/app-url"
+      Type: String
+      Value: !Sub "https://${Distribution.DomainName}"
+      Description: Public URL of the BazaarVaani web app (read by Lambdas for bill links)
+
+  # ------------------------------------------------------------------ guardrails
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref BudgetUSD, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref OwnerEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref OwnerEmail }]
+
+  WorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: BazaarVaani worker is failing to process orders
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref WorkerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OwnerTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-ops"
+      DashboardBody: !Sub |
+        {"widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Orders processed (worker)","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/Lambda","Invocations","FunctionName","${WorkerFunction}"],[".","Errors",".","."]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Worker latency p90 (ms)","region":"${AWS::Region}","stat":"p90","period":300,
+            "metrics":[["AWS/Lambda","Duration","FunctionName","${WorkerFunction}"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"API requests","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"DynamoDB consumed capacity","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/DynamoDB","ConsumedReadCapacityUnits","TableName","${Table}"],[".","ConsumedWriteCapacityUnits",".","."]]}}
+        ]}
+
+Outputs:
+  AppUrl:
+    Description: Open this - the BazaarVaani dashboard (HTTPS, works on phones)
+    Value: !Sub "https://${Distribution.DomainName}"
+  WebhookUrl:
+    Description: Paste into Meta WhatsApp > Configuration > Webhook URL
+    Value: !Sub "https://${Distribution.DomainName}/webhook/whatsapp"
+  ApiUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  WebBucketName:
+    Value: !Ref WebBucket
+  DistributionId:
+    Value: !Ref Distribution
+  SeedFunctionName:
+    Value: !Ref SeedFunction
+  MediaBucketName:
+    Value: !Ref MediaBucket
